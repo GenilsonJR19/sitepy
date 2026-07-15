@@ -3,6 +3,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from html import escape
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+import bcrypt
 import hashlib
 import hmac
 import json
@@ -17,6 +18,8 @@ DB_PATH = BASE_DIR / "shop.db"
 SECRET = "change-this-secret-for-production"
 HOST = "127.0.0.1"
 PORT = 8000
+SESSION_COOKIE = "session_id"
+SESSION_MAX_AGE = 60 * 60 * 24 * 14
 
 
 CATEGORIES = {
@@ -174,6 +177,22 @@ def init_db():
                 created_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                email TEXT NOT NULL UNIQUE,
+                password_hash BLOB NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS cart_items (
                 cart_id TEXT NOT NULL,
                 product_id INTEGER NOT NULL,
@@ -213,6 +232,9 @@ def init_db():
                 """,
                 PRODUCTS,
             )
+        columns = [row["name"] for row in conn.execute("PRAGMA table_info(orders)").fetchall()]
+        if "user_id" not in columns:
+            conn.execute("ALTER TABLE orders ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE SET NULL")
 
 
 def money(value):
@@ -236,11 +258,82 @@ def unpack_cookie(value):
     return None
 
 
+def hash_password(password):
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+
+
+def verify_password(password, password_hash):
+    return bcrypt.checkpw(password.encode("utf-8"), password_hash.encode("utf-8"))
+
+
+def normalize_email(email):
+    return email.strip().lower()
+
+
+def get_field(data, name):
+    return data.get(name, [""])[0].strip()
+
+
+def get_current_user(handler):
+    cookie_header = handler.headers.get("Cookie", "")
+    jar = cookies.SimpleCookie(cookie_header)
+    session_id = unpack_cookie(jar.get(SESSION_COOKIE).value) if jar.get(SESSION_COOKIE) else None
+    if not session_id:
+        return None
+    now = int(time.time())
+    with get_db() as conn:
+        row = conn.execute(
+            """
+            SELECT u.*
+            FROM sessions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.id = ? AND s.expires_at > ?
+            """,
+            (session_id, now),
+        ).fetchone()
+        conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+    return row
+
+
+def create_session(user_id):
+    session_id = secrets.token_urlsafe(32)
+    now = int(time.time())
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO sessions (id, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+            (session_id, user_id, now, now + SESSION_MAX_AGE),
+        )
+    return session_id
+
+
+def delete_session(handler):
+    cookie_header = handler.headers.get("Cookie", "")
+    jar = cookies.SimpleCookie(cookie_header)
+    session_id = unpack_cookie(jar.get(SESSION_COOKIE).value) if jar.get(SESSION_COOKIE) else None
+    if session_id:
+        with get_db() as conn:
+            conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+
+
+def auth_link(user):
+    if user:
+        return f"""
+        <a class="account-link" href="/account">OlÃ¡, {escape(user['name'])}</a>
+        <form class="logout-form" method="post" action="/logout">
+          <button type="submit">Sair</button>
+        </form>
+        """
+    return """
+    <a class="account-link" href="/login">Entrar</a>
+    <a class="account-link is-primary" href="/signup">Criar conta</a>
+    """
+
+
 def attrs(**items):
     return " ".join(f'{key}="{escape(str(value), quote=True)}"' for key, value in items.items())
 
 
-def render_page(title, body, cart_count=0, active=None):
+def render_page(title, body, cart_count=0, active=None, user=None):
     nav = "".join(
         f'<a class="nav-link {"is-active" if active == slug else ""}" href="/category/{slug}">{label}</a>'
         for slug, label in CATEGORIES.items()
@@ -260,7 +353,10 @@ def render_page(title, body, cart_count=0, active=None):
       <span>Prazer, Clementaine!</span>
     </a>
     <nav class="main-nav">{nav}</nav>
-    <a class="cart-link" href="/cart">Carrinho <span>{cart_count}</span></a>
+    <div class="header-actions">
+      {auth_link(user)}
+      <a class="cart-link" href="/cart">Carrinho <span>{cart_count}</span></a>
+    </div>
   </header>
   <main>{body}</main>
   <footer class="site-footer">
@@ -334,6 +430,7 @@ def cart_rows(cart_id):
 class ShopHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         cart_id, is_new = get_or_create_cart(self)
+        user = get_current_user(self)
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
 
@@ -341,28 +438,54 @@ class ShopHandler(BaseHTTPRequestHandler):
             self.serve_static(path)
             return
         if path == "/":
-            self.respond(self.home(cart_id), is_new, cart_id)
+            self.respond(self.home(cart_id, user), is_new, cart_id)
+            return
+        if path == "/signup":
+            self.respond(self.signup(cart_id, user), is_new, cart_id)
+            return
+        if path == "/login":
+            self.respond(self.login(cart_id, user), is_new, cart_id)
+            return
+        if path == "/account":
+            self.respond(self.account(cart_id, user), is_new, cart_id)
             return
         if path.startswith("/category/"):
-            self.respond(self.category(path.split("/")[-1], cart_id), is_new, cart_id)
+            self.respond(self.category(path.split("/")[-1], cart_id, user), is_new, cart_id)
             return
         if path.startswith("/product/"):
-            self.respond(self.product(path.split("/")[-1], cart_id), is_new, cart_id)
+            self.respond(self.product(path.split("/")[-1], cart_id, user), is_new, cart_id)
             return
         if path == "/cart":
-            self.respond(self.cart(cart_id), is_new, cart_id)
+            self.respond(self.cart(cart_id, user), is_new, cart_id)
             return
         if path == "/checkout":
-            self.respond(self.checkout(cart_id), is_new, cart_id)
+            self.respond(self.checkout(cart_id, user), is_new, cart_id)
             return
         self.not_found()
 
     def do_POST(self):
         cart_id, is_new = get_or_create_cart(self)
+        user = get_current_user(self)
         length = int(self.headers.get("Content-Length", "0"))
         data = parse_qs(self.rfile.read(length).decode())
         path = urlparse(self.path).path.rstrip("/") or "/"
 
+        if path == "/signup":
+            self.handle_signup(cart_id, is_new, data)
+            return
+        if path == "/login":
+            self.handle_login(cart_id, is_new, data)
+            return
+        if path == "/logout":
+            delete_session(self)
+            self.redirect("/", is_new, cart_id, clear_session=True)
+            return
+        if path == "/change-password":
+            self.handle_change_password(cart_id, is_new, data, user)
+            return
+        if path == "/delete-account":
+            self.handle_delete_account(cart_id, is_new, data, user)
+            return
         if path == "/add-to-cart":
             product_id = int(data.get("product_id", ["0"])[0])
             quantity = max(1, int(data.get("quantity", ["1"])[0]))
@@ -395,12 +518,201 @@ class ShopHandler(BaseHTTPRequestHandler):
             self.redirect("/cart", is_new, cart_id)
             return
         if path == "/checkout":
-            order_id = self.create_order(cart_id, data)
+            if not user:
+                self.redirect("/login?next=/checkout", is_new, cart_id)
+                return
+            order_id = self.create_order(cart_id, data, user)
             self.redirect(f"/checkout?order={order_id}", is_new, cart_id)
             return
         self.not_found()
 
-    def home(self, cart_id):
+    def signup(self, cart_id, user, message=""):
+        if user:
+            return self.account(cart_id, user)
+        body = f"""
+        <section class="auth-panel">
+          <div>
+            <p class="eyebrow">Sua conta</p>
+            <h1>Criar conta</h1>
+            <p>Salve seus dados, acompanhe pedidos e finalize compras com seguranca.</p>
+          </div>
+          <form class="auth-form" method="post" action="/signup">
+            {f'<p class="form-error">{escape(message)}</p>' if message else ''}
+            <label>Nome <input name="name" autocomplete="name" required></label>
+            <label>Email <input name="email" type="email" autocomplete="email" required></label>
+            <label>Senha <input name="password" type="password" minlength="8" autocomplete="new-password" required></label>
+            <button type="submit">Criar conta</button>
+            <p>Ja tem conta? <a href="/login">Entrar</a></p>
+          </form>
+        </section>
+        """
+        return render_page("Criar conta", body, cart_count(cart_id), user=user)
+
+    def login(self, cart_id, user, message=""):
+        if user:
+            return self.account(cart_id, user)
+        parsed = urlparse(self.path)
+        next_url = parse_qs(parsed.query).get("next", ["/account"])[0]
+        if not next_url.startswith("/") or next_url.startswith("//"):
+            next_url = "/account"
+        body = f"""
+        <section class="auth-panel">
+          <div>
+            <p class="eyebrow">Bem-vinda de volta</p>
+            <h1>Entrar</h1>
+            <p>Acesse seu perfil, historico de pedidos e carrinho.</p>
+          </div>
+          <form class="auth-form" method="post" action="/login">
+            {f'<p class="form-error">{escape(message)}</p>' if message else ''}
+            <input type="hidden" name="next" value="{escape(next_url, quote=True)}">
+            <label>Email <input name="email" type="email" autocomplete="email" required></label>
+            <label>Senha <input name="password" type="password" autocomplete="current-password" required></label>
+            <button type="submit">Entrar</button>
+            <p>Nao tem conta? <a href="/signup">Criar conta</a></p>
+          </form>
+        </section>
+        """
+        return render_page("Entrar", body, cart_count(cart_id), user=user)
+
+    def account(self, cart_id, user, message="", error=""):
+        if not user:
+            return self.login(cart_id, user, "Entre para ver sua conta.")
+        params = parse_qs(urlparse(self.path).query)
+        if params.get("password") == ["changed"] and not message:
+            message = "Senha alterada com sucesso."
+        with get_db() as conn:
+            orders = conn.execute(
+                "SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC",
+                (user["id"],),
+            ).fetchall()
+            order_items = {}
+            if orders:
+                ids = ",".join("?" for _ in orders)
+                rows = conn.execute(
+                    f"""
+                    SELECT oi.order_id, p.name, oi.quantity, oi.price
+                    FROM order_items oi
+                    JOIN products p ON p.id = oi.product_id
+                    WHERE oi.order_id IN ({ids})
+                    ORDER BY oi.order_id DESC, p.name
+                    """,
+                    [order["id"] for order in orders],
+                ).fetchall()
+                for row in rows:
+                    order_items.setdefault(row["order_id"], []).append(row)
+        if orders:
+            orders_html = "".join(
+                f"""
+                <article class="order-card">
+                  <div class="order-head">
+                    <h3>Pedido #{order['id']}</h3>
+                    <strong>{money(order['total'])}</strong>
+                  </div>
+                  <p>{time.strftime('%d/%m/%Y %H:%M', time.localtime(order['created_at']))}</p>
+                  <ul>
+                    {''.join(f'<li>{item["quantity"]}x {escape(item["name"])} - {money(item["price"])}</li>' for item in order_items.get(order["id"], []))}
+                  </ul>
+                </article>
+                """
+                for order in orders
+            )
+        else:
+            orders_html = "<p class='muted'>Voce ainda nao fez pedidos com esta conta.</p>"
+        body = f"""
+        <section class="page-title">
+          <p class="eyebrow">Perfil</p>
+          <h1>{escape(user['name'])}</h1>
+        </section>
+        <section class="account-layout">
+          <div class="profile-panel">
+            {f'<p class="form-success">{escape(message)}</p>' if message else ''}
+            {f'<p class="form-error">{escape(error)}</p>' if error else ''}
+            <h2>Dados da conta</h2>
+            <p><strong>Email:</strong> {escape(user['email'])}</p>
+            <p><strong>Conta criada:</strong> {time.strftime('%d/%m/%Y', time.localtime(user['created_at']))}</p>
+            <h2>Alterar senha</h2>
+            <form class="auth-form compact" method="post" action="/change-password">
+              <label>Senha atual <input name="current_password" type="password" autocomplete="current-password" required></label>
+              <label>Nova senha <input name="new_password" type="password" minlength="8" autocomplete="new-password" required></label>
+              <button type="submit">Alterar senha</button>
+            </form>
+            <h2>Excluir conta</h2>
+            <form class="auth-form compact danger-zone" method="post" action="/delete-account">
+              <label>Digite sua senha <input name="password" type="password" autocomplete="current-password" required></label>
+              <button type="submit">Excluir minha conta</button>
+            </form>
+          </div>
+          <div class="orders-panel">
+            <h2>Historico de pedidos</h2>
+            {orders_html}
+          </div>
+        </section>
+        """
+        return render_page("Minha conta", body, cart_count(cart_id), user=user)
+
+    def handle_signup(self, cart_id, is_new, data):
+        name = get_field(data, "name")
+        email = normalize_email(get_field(data, "email"))
+        password = get_field(data, "password")
+        if not name or not email or len(password) < 8:
+            self.respond(self.signup(cart_id, None, "Preencha todos os campos. A senha precisa ter pelo menos 8 caracteres."), is_new, cart_id)
+            return
+        try:
+            with get_db() as conn:
+                cursor = conn.execute(
+                    "INSERT INTO users (name, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
+                    (name, email, hash_password(password), int(time.time())),
+                )
+                user_id = cursor.lastrowid
+        except sqlite3.IntegrityError:
+            self.respond(self.signup(cart_id, None, "Este email ja esta cadastrado."), is_new, cart_id)
+            return
+        self.redirect("/account", is_new, cart_id, session_id=create_session(user_id))
+
+    def handle_login(self, cart_id, is_new, data):
+        email = normalize_email(get_field(data, "email"))
+        password = get_field(data, "password")
+        next_url = get_field(data, "next") or "/account"
+        if not next_url.startswith("/") or next_url.startswith("//"):
+            next_url = "/account"
+        with get_db() as conn:
+            user = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+        if not user or not verify_password(password, user["password_hash"]):
+            self.respond(self.login(cart_id, None, "Email ou senha invalidos."), is_new, cart_id)
+            return
+        self.redirect(next_url, is_new, cart_id, session_id=create_session(user["id"]))
+
+    def handle_change_password(self, cart_id, is_new, data, user):
+        if not user:
+            self.redirect("/login", is_new, cart_id)
+            return
+        current = get_field(data, "current_password")
+        new_password = get_field(data, "new_password")
+        if not verify_password(current, user["password_hash"]):
+            self.respond(self.account(cart_id, user, error="Senha atual incorreta."), is_new, cart_id)
+            return
+        if len(new_password) < 8:
+            self.respond(self.account(cart_id, user, error="A nova senha precisa ter pelo menos 8 caracteres."), is_new, cart_id)
+            return
+        with get_db() as conn:
+            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(new_password), user["id"]))
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user["id"],))
+        self.redirect("/account?password=changed", is_new, cart_id, session_id=create_session(user["id"]))
+
+    def handle_delete_account(self, cart_id, is_new, data, user):
+        if not user:
+            self.redirect("/login", is_new, cart_id)
+            return
+        if not verify_password(get_field(data, "password"), user["password_hash"]):
+            self.respond(self.account(cart_id, user, error="Senha incorreta. A conta nao foi excluida."), is_new, cart_id)
+            return
+        with get_db() as conn:
+            conn.execute("UPDATE orders SET user_id = NULL WHERE user_id = ?", (user["id"],))
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user["id"],))
+            conn.execute("DELETE FROM users WHERE id = ?", (user["id"],))
+        self.redirect("/", is_new, cart_id, clear_session=True)
+
+    def home(self, cart_id, user):
         with get_db() as conn:
             products = conn.execute("SELECT * FROM products ORDER BY id LIMIT 8").fetchall()
         categories = "".join(
@@ -431,11 +743,11 @@ class ShopHandler(BaseHTTPRequestHandler):
           <div class="product-grid">{cards}</div>
         </section>
         """
-        return render_page("Compre roupas e acessórios", body, cart_count(cart_id))
+        return render_page("Compre roupas e acessórios", body, cart_count(cart_id), user=user)
 
-    def category(self, slug, cart_id):
+    def category(self, slug, cart_id, user):
         if slug not in CATEGORIES:
-            return render_page("Categoria não encontrada", "<section class='section'><h1>Categoria não encontrada</h1></section>", cart_count(cart_id))
+            return render_page("Categoria não encontrada", "<section class='section'><h1>Categoria não encontrada</h1></section>", cart_count(cart_id), user=user)
         with get_db() as conn:
             products = conn.execute(
                 "SELECT * FROM products WHERE category = ? ORDER BY name",
@@ -449,13 +761,13 @@ class ShopHandler(BaseHTTPRequestHandler):
         </section>
         <section class="section"><div class="product-grid">{cards}</div></section>
         """
-        return render_page(CATEGORIES[slug], body, cart_count(cart_id), active=slug)
+        return render_page(CATEGORIES[slug], body, cart_count(cart_id), active=slug, user=user)
 
-    def product(self, product_id, cart_id):
+    def product(self, product_id, cart_id, user):
         with get_db() as conn:
             product = conn.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
         if not product:
-            return render_page("Product not found", "<section class='section'><h1>Produto não encontrado</h1></section>", cart_count(cart_id))
+            return render_page("Product not found", "<section class='section'><h1>Produto não encontrado</h1></section>", cart_count(cart_id), user=user)
         body = f"""
         <section class="product-detail">
           <div class="detail-image"><img src="{escape(product['image'])}" alt="{escape(product['name'])}"></div>
@@ -473,9 +785,9 @@ class ShopHandler(BaseHTTPRequestHandler):
           </div>
         </section>
         """
-        return render_page(product["name"], body, cart_count(cart_id), active=product["category"])
+        return render_page(product["name"], body, cart_count(cart_id), active=product["category"], user=user)
 
-    def cart(self, cart_id):
+    def cart(self, cart_id, user):
         rows = cart_rows(cart_id)
         if not rows:
             body = """
@@ -485,7 +797,7 @@ class ShopHandler(BaseHTTPRequestHandler):
               <a class="primary-link" href="/">Adicione seus produtos</a>
             </section>
             """
-            return render_page("Carrinho", body, 0)
+            return render_page("Carrinho", body, 0, user=user)
         total = sum(row["line_total"] for row in rows)
         items = "".join(
             f"""
@@ -517,9 +829,9 @@ class ShopHandler(BaseHTTPRequestHandler):
           </aside>
         </section>
         """
-        return render_page("Carrinho", body, cart_count(cart_id))
+        return render_page("Carrinho", body, cart_count(cart_id), user=user)
 
-    def checkout(self, cart_id):
+    def checkout(self, cart_id, user):
         parsed = urlparse(self.path)
         params = parse_qs(parsed.query)
         if params.get("order"):
@@ -530,17 +842,19 @@ class ShopHandler(BaseHTTPRequestHandler):
               <a class="primary-link" href="/">Continue comprando</a>
             </section>
             """
-            return render_page("Pedido Feito", body, cart_count(cart_id))
+            return render_page("Pedido Feito", body, cart_count(cart_id), user=user)
         rows = cart_rows(cart_id)
         if not rows:
-            return self.cart(cart_id)
+            return self.cart(cart_id, user)
+        if not user:
+            return self.login(cart_id, user, "Entre ou crie uma conta para finalizar o pedido.")
         total = sum(row["line_total"] for row in rows)
         body = f"""
         <section class="page-title"><h1>Informe o local de entrega</h1></section>
         <section class="checkout-layout">
           <form class="checkout-form" method="post" action="/checkout">
-            <label>Name <input name="Nome" required></label>
-            <label>Email <input name="email" type="email" required></label>
+            <label>Nome <input name="name" value="{escape(user['name'], quote=True)}" required></label>
+            <label>Email <input name="email" type="email" value="{escape(user['email'], quote=True)}" required></label>
             <label>Endereço <textarea name="address" required></textarea></label>
             <button type="submit">Finalize o seu pedido</button>
           </form>
@@ -551,9 +865,9 @@ class ShopHandler(BaseHTTPRequestHandler):
           </aside>
         </section>
         """
-        return render_page("Informe o seu endereço", body, cart_count(cart_id))
+        return render_page("Informe o seu endereço", body, cart_count(cart_id), user=user)
 
-    def create_order(self, cart_id, data):
+    def create_order(self, cart_id, data, user):
         rows = cart_rows(cart_id)
         if not rows:
             return 0
@@ -561,15 +875,16 @@ class ShopHandler(BaseHTTPRequestHandler):
         with get_db() as conn:
             cursor = conn.execute(
                 """
-                INSERT INTO orders (customer_name, email, address, total, created_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO orders (customer_name, email, address, total, created_at, user_id)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    data.get("name", [""])[0],
-                    data.get("email", [""])[0],
-                    data.get("address", [""])[0],
+                    get_field(data, "name") or user["name"],
+                    normalize_email(get_field(data, "email")) or user["email"],
+                    get_field(data, "address"),
                     total,
                     int(time.time()),
+                    user["id"],
                 ),
             )
             order_id = cursor.lastrowid
@@ -599,21 +914,30 @@ class ShopHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
-    def respond(self, html, is_new=False, cart_id=None):
+    def set_cookie_headers(self, is_new=False, cart_id=None, session_id=None, clear_session=False):
+        if is_new and cart_id:
+            self.send_header("Set-Cookie", f"cart_id={pack_cookie(cart_id)}; Path=/; HttpOnly; SameSite=Lax")
+        if session_id:
+            self.send_header(
+                "Set-Cookie",
+                f"{SESSION_COOKIE}={pack_cookie(session_id)}; Path=/; Max-Age={SESSION_MAX_AGE}; HttpOnly; SameSite=Lax",
+            )
+        if clear_session:
+            self.send_header("Set-Cookie", f"{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
+
+    def respond(self, html, is_new=False, cart_id=None, session_id=None, clear_session=False):
         payload = html.encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
-        if is_new and cart_id:
-            self.send_header("Set-Cookie", f"cart_id={pack_cookie(cart_id)}; Path=/; HttpOnly; SameSite=Lax")
+        self.set_cookie_headers(is_new, cart_id, session_id, clear_session)
         self.end_headers()
         self.wfile.write(payload)
 
-    def redirect(self, location, is_new=False, cart_id=None):
+    def redirect(self, location, is_new=False, cart_id=None, session_id=None, clear_session=False):
         self.send_response(303)
         self.send_header("Location", location)
-        if is_new and cart_id:
-            self.send_header("Set-Cookie", f"cart_id={pack_cookie(cart_id)}; Path=/; HttpOnly; SameSite=Lax")
+        self.set_cookie_headers(is_new, cart_id, session_id, clear_session)
         self.end_headers()
 
     def not_found(self):

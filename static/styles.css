@@ -52,6 +52,7 @@ img {
 .brand,
 .main-nav,
 .cart-link,
+.account-link,
 .product-actions,
 .detail-form,
 .summary p {
@@ -82,6 +83,7 @@ img {
 }
 
 .nav-link,
+.account-link,
 .cart-link {
   min-height: 38px;
   padding: 8px 12px;
@@ -91,8 +93,33 @@ img {
 
 .nav-link:hover,
 .nav-link.is-active,
+.account-link:hover,
 .cart-link {
   background: #efe7db;
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  justify-content: end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.account-link {
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.account-link.is-primary {
+  color: white;
+  background: var(--teal);
+}
+
+.logout-form button {
+  min-height: 38px;
+  padding: 8px 12px;
+  background: #5b5148;
 }
 
 .cart-link {
@@ -400,7 +427,11 @@ textarea {
 }
 
 .summary,
-.checkout-form {
+.checkout-form,
+.auth-form,
+.profile-panel,
+.orders-panel,
+.order-card {
   padding: 22px;
   background: white;
   border: 1px solid var(--line);
@@ -432,6 +463,113 @@ textarea {
   display: grid;
   gap: 7px;
   font-weight: 700;
+}
+
+.auth-panel,
+.account-layout {
+  width: min(980px, calc(100% - 36px));
+  margin: 0 auto;
+  padding: 58px 0;
+}
+
+.auth-panel {
+  min-height: 560px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 420px;
+  gap: 34px;
+  align-items: center;
+}
+
+.auth-panel h1 {
+  font-size: clamp(40px, 6vw, 68px);
+}
+
+.auth-form {
+  display: grid;
+  gap: 16px;
+}
+
+.auth-form.compact {
+  margin-bottom: 26px;
+  padding: 0;
+  border: 0;
+}
+
+.auth-form label {
+  display: grid;
+  gap: 7px;
+  font-weight: 700;
+}
+
+.auth-form a {
+  color: var(--teal);
+  font-weight: 800;
+}
+
+.form-error,
+.form-success {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  font-weight: 700;
+}
+
+.form-error {
+  color: #7f1d1d;
+  background: #fee2e2;
+}
+
+.form-success {
+  color: #14532d;
+  background: #dcfce7;
+}
+
+.account-layout {
+  display: grid;
+  grid-template-columns: minmax(280px, 0.75fr) minmax(0, 1.25fr);
+  gap: 24px;
+  align-items: start;
+}
+
+.profile-panel,
+.orders-panel {
+  display: grid;
+  gap: 16px;
+}
+
+.profile-panel h2,
+.orders-panel h2 {
+  margin-bottom: 0;
+  font-size: 24px;
+}
+
+.danger-zone button {
+  background: #991b1b;
+}
+
+.danger-zone button:hover {
+  background: #b91c1c;
+}
+
+.order-card {
+  display: grid;
+  gap: 10px;
+}
+
+.order-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.order-card p,
+.muted {
+  color: var(--muted);
+}
+
+.order-card ul {
+  margin: 0;
+  padding-left: 20px;
 }
 
 .empty-state {
@@ -472,7 +610,9 @@ textarea {
 
   .product-detail,
   .cart-layout,
-  .checkout-layout {
+  .checkout-layout,
+  .auth-panel,
+  .account-layout {
     grid-template-columns: 1fr;
   }
 
